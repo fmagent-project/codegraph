@@ -49,6 +49,7 @@ import {
 import { resolveImportPath } from '../import-resolver';
 import { stripCommentsForRegex } from '../strip-comments';
 import { escapeRegExp } from '../../utils';
+import { lineAt } from '../synth-utils';
 
 /**
  * Match `Function("name")`, `AsyncFunction("name")`, or `Property("name")`
@@ -123,7 +124,7 @@ function extractExpoMethods(filePath: string, source: string, language: 'swift' 
     const methodName = m[2]!;
     // Compute line number from match index.
     const before = source.slice(0, m.index);
-    const startLine = before.split('\n').length;
+    const startLine = lineAt(source, m.index);
     // Avoid duplicates if the same method literal appears twice in one
     // file (e.g., declared and re-declared inside a `View {...}` block).
     const dedupKey = `${methodName}:${startLine}`;
@@ -219,7 +220,8 @@ interface NativeBinding {
   file: string;
 }
 
-const bindingMemo = new WeakMap<ResolutionContext, Map<string, NativeBinding | null>>();
+/** Per context, renewed with the route list (whose identity changes when the resolver's caches do). */
+const bindingMemo = new WeakMap<ResolutionContext, { source: readonly Node[]; memo: Map<string, NativeBinding | null> }>();
 
 /**
  * What `name` is bound to in `file`: `const X = requireNativeModule('N')`
@@ -228,8 +230,10 @@ const bindingMemo = new WeakMap<ResolutionContext, Map<string, NativeBinding | n
  * whose whole body is `export default requireNativeModule<CameraNativeModule>('ExpoCamera')`.
  */
 function nativeBinding(name: string, file: string, context: ResolutionContext): NativeBinding | null {
-  let memo = bindingMemo.get(context);
-  if (!memo) bindingMemo.set(context, (memo = new Map()));
+  const source = context.getNodesByKind('route');
+  let entry = bindingMemo.get(context);
+  if (!entry || entry.source !== source) bindingMemo.set(context, (entry = { source, memo: new Map() }));
+  const memo = entry.memo;
   const key = `${file}\0${name}`;
   if (memo.has(key)) return memo.get(key)!;
   let found: NativeBinding | null = null;

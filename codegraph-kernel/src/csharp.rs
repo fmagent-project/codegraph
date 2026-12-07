@@ -69,6 +69,17 @@ fn generic_args_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"<[^>]*>").unwrap())
 }
+/// extractCall's C# null-conditional / null-forgiving receiver (`/[?!]\./g`).
+fn null_receiver_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[?!]\.").unwrap())
+}
+/// A method group's `receiver.Member` (function-ref.ts member_access_expression):
+/// `/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/` with JS's ASCII `\w`.
+fn member_value_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][0-9A-Za-z_]*(?:\.[A-Za-z_][0-9A-Za-z_]*)+$").unwrap())
+}
 /// `/^[A-Za-z_]\w*$/` with JS's ASCII `\w` (Rust's default `\w` is Unicode).
 fn ascii_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -128,7 +139,7 @@ struct Cand {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -151,9 +162,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(csharp) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
+    let tree = crate::parse_budget::parse(&mut parser, source)?;
     if tree.root_node().has_error() {
         return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
     }
@@ -211,8 +220,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     // scopes only its own body — visit_node.
     let root = tree.root_node();
     let mut pkg_pushed = false;
-    for i in 0..root.named_child_count() {
-        let Some(child) = root.named_child(i) else { continue };
+    for child in root.named_children(&mut root.walk()) {
         if child.kind() != "file_scoped_namespace_declaration" {
             continue;
         }
@@ -420,8 +428,7 @@ impl<'t> Walker<'t> {
     /// levels wins; none → public in an interface, internal in a namespace
     /// or the file, private in a class or struct (the C# defaults).
     fn visibility_of(&self, node: Node) -> u8 {
-        for i in 0..node.child_count() {
-            let Some(child) = node.child(i) else { continue };
+        for child in node.children(&mut node.walk()) {
             if child.kind() == "modifier" {
                 match self.text(child) {
                     "public" => return 1,
@@ -461,8 +468,7 @@ impl<'t> Walker<'t> {
     fn is_const(&self, node: Node) -> bool {
         let mut has_static = false;
         let mut has_readonly = false;
-        for i in 0..node.child_count() {
-            let Some(child) = node.child(i) else { continue };
+        for child in node.children(&mut node.walk()) {
             if child.kind() != "modifier" {
                 continue;
             }
@@ -500,11 +506,9 @@ impl<'t> Walker<'t> {
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -534,10 +538,8 @@ impl<'t> Walker<'t> {
                 if let Some(row) = row {
                     self.stack.push(Scope { row, kind: "namespace", name: full });
                 }
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        self.visit_node(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    self.visit_node(c);
                 }
                 if row.is_some() {
                     self.stack.pop();
@@ -592,21 +594,21 @@ impl<'t> Walker<'t> {
                 }
                 None => Vec::new(),
             };
-            self.scan_fn_ref_subtree(node, 0, &walked);
+            self.scan_fn_ref_subtree(node, 0, &walked.into_iter().collect());
             skip_children = true;
         } else if kind == "field_declaration" && self.inside_class_like() {
             // Each declarator, `= initializer` included, is walked with its
             // field on the stack (extract_field); the candidates-only scan
             // covers the rest, skipping the declarators that walk captured.
             let walked = self.extract_field(node);
-            self.scan_fn_ref_subtree(node, 0, &walked);
+            self.scan_fn_ref_subtree(node, 0, &walked.into_iter().collect());
             skip_children = true;
         } else if kind == "local_declaration_statement" && !self.inside_class_like() {
             // Top-level statements: extractVariable's generic fallback finds no
             // direct identifier/variable_declarator children (C# nests them in
             // variable_declaration) → ZERO nodes, zero refs. Candidates only.
             self.extract_variable(node);
-            self.scan_fn_ref_subtree(node, 0, &[]);
+            self.scan_fn_ref_subtree(node, 0, &HashSet::new());
             skip_children = true;
         } else if kind == "using_directive" {
             self.extract_import(node);
@@ -626,10 +628,8 @@ impl<'t> Walker<'t> {
         // attribute to the enclosing scope (checklist §dispatch).
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -684,10 +684,8 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -715,10 +713,8 @@ impl<'t> Walker<'t> {
         // children falls through (base-arg identifiers still feed fn-ref
         // capture, mirroring the TS walk).
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         // no synthesizeMembers for C#
         self.stack.pop();
@@ -745,10 +741,8 @@ impl<'t> Walker<'t> {
         // NOTE: extractStruct does NOT call extractDecoratorsFor (TS parity).
         if let Some(body) = body {
             self.stack.push(Scope { row, kind: "struct", name });
-            for i in 0..body.named_child_count() {
-                if let Some(c) = body.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in body.named_children(&mut body.walk()) {
+                self.visit_node(c);
             }
             self.stack.pop();
         }
@@ -765,10 +759,8 @@ impl<'t> Walker<'t> {
         self.extract_inheritance(node, row);
         self.stack.push(Scope { row, kind: "interface", name });
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -787,8 +779,7 @@ impl<'t> Walker<'t> {
         // an `extends` ref named `byte` (garbage, PRESERVE).
         self.extract_inheritance(node, row);
         self.stack.push(Scope { row, kind: "enum", name });
-        for i in 0..body.named_child_count() {
-            let Some(child) = body.named_child(i) else { continue };
+        for child in body.named_children(&mut body.walk()) {
             if child.kind() == "enum_member_declaration" {
                 self.extract_enum_members(child);
             } else {
@@ -1078,8 +1069,7 @@ impl<'t> Walker<'t> {
         // level produces no node, no calls ref, no instantiates — preserve).
         let kind: &'static str = if self.is_const(node) { "constant" } else { "variable" };
         let docstring = preceding_docstring(node, self.src);
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             let name = match child.kind() {
                 "identifier" => self.text(child).to_string(),
                 "variable_declarator" => self.extract_name(child),
@@ -1171,6 +1161,13 @@ impl<'t> Walker<'t> {
             callee_name = self.text(func).to_string();
         }
 
+        // Null-conditional / null-forgiving receivers spelled with plain dots
+        // (#2906): `_maybe?.Send` / `_maybe!.Send` → `_maybe.Send`. Mirrors
+        // extractCall's `/[?!]\./g` (tree-sitter.ts): leftmost, non-overlapping.
+        if callee_name.contains("?.") || callee_name.contains("!.") {
+            callee_name = null_receiver_re().replace_all(&callee_name, ".").into_owned();
+        }
+
         // Shared parenthesized-conversion normalization — the one shared
         // normalization C# actually hits: `(myDel)(x)` → `myDel`.
         if !callee_name.is_empty() {
@@ -1237,10 +1234,8 @@ impl<'t> Walker<'t> {
         self.push_ref(row, &type_name, edge_kind_index("extends").unwrap(), line, column);
 
         self.stack.push(Scope { row, kind: "class", name: anon_name });
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -1291,13 +1286,11 @@ impl<'t> Walker<'t> {
     /// `(repo)` argument-list / `BaseDto(Name)` / `: byte` shapes preserved).
     fn extract_inheritance(&mut self, node: Node<'t>, class_row: u32) {
         let extends_kind = edge_kind_index("extends").unwrap();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() != "base_list" {
                 continue;
             }
-            for j in 0..child.named_child_count() {
-                let Some(base) = child.named_child(j) else { continue };
+            for base in child.named_children(&mut child.walk()) {
                 let name = if base.kind() == "generic_name" {
                     // `ClientBase<T>` → head identifier; position = generic_name.
                     let ident = (0..base.named_child_count())
@@ -1336,8 +1329,7 @@ impl<'t> Walker<'t> {
         }
         // Method/constructor parameters: ONLY each `parameter`'s `type` field.
         if let Some(params) = node.child_by_field_name("parameters") {
-            for i in 0..params.named_child_count() {
-                let Some(p) = params.named_child(i) else { continue };
+            for p in params.named_children(&mut params.walk()) {
                 if p.kind() != "parameter" {
                     continue;
                 }
@@ -1355,8 +1347,7 @@ impl<'t> Walker<'t> {
             .filter_map(|i| node.named_child(i))
             .find(|c| c.kind() == "parameter_list");
         let Some(param_list) = param_list else { return };
-        for i in 0..param_list.named_child_count() {
-            let Some(p) = param_list.named_child(i) else { continue };
+        for p in param_list.named_children(&mut param_list.walk()) {
             if p.kind() != "parameter" {
                 continue;
             }
@@ -1392,10 +1383,8 @@ impl<'t> Walker<'t> {
                 }
             }
             _ => {
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        self.walk_type_position(c, from_row);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    self.walk_type_position(c, from_row);
                 }
             }
         }
@@ -1426,10 +1415,8 @@ impl<'t> Walker<'t> {
         let mut values: Vec<Node> = Vec::new();
         match mode {
             Mode::Args | Mode::List => {
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        values.push(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    values.push(c);
                 }
             }
             Mode::Rhs => {
@@ -1499,10 +1486,8 @@ impl<'t> Walker<'t> {
             }
             "argument" => {
                 // Transparent layer (field=null) → recurse all named children.
-                for i in 0..v.named_child_count() {
-                    if let Some(c) = v.named_child(i) {
-                        self.normalize_fn_ref_value(c, from, depth + 1);
-                    }
+                for c in v.named_children(&mut v.walk()) {
+                    self.normalize_fn_ref_value(c, from, depth + 1);
                 }
             }
             "member_access_expression" => {
@@ -1518,6 +1503,15 @@ impl<'t> Walker<'t> {
                 if is_this {
                     let name = self.text(name_node);
                     self.push_fn_ref_cand(from, name, name_node);
+                } else {
+                    // A method group through a receiver, `worker.Run` (#2906):
+                    // the receiver kept, a `this.` before a field dropped; it
+                    // skips the name gate (flush_fn_ref_candidates).
+                    let stripped = strip_js_ws(self.text(v));
+                    let value = stripped.strip_prefix("this.").unwrap_or(&stripped).to_string();
+                    if member_value_re().is_match(&value) {
+                        self.push_fn_ref_cand(from, &value, name_node);
+                    }
                 }
             }
             _ => {}
@@ -1538,7 +1532,7 @@ impl<'t> Walker<'t> {
         });
     }
 
-    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32, walked: &[usize]) {
+    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32, walked: &HashSet<usize>) {
         stack_guard!();
         if depth > 12 {
             return;
@@ -1560,10 +1554,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1, walked);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1, walked);
         }
     }
 
@@ -1574,11 +1566,14 @@ impl<'t> Walker<'t> {
         }
         let mut seen: HashSet<(String, String)> = HashSet::new();
         for c in cands {
-            // C# candidates are always bare names (its this-forms normalize to
-            // the bare member), so the `this.`/`::` bypasses are inert — kept
-            // for shared-shape parity. Gate: definedHere ∪ importedNames.
+            // C# candidates are bare names (its this-forms normalize to the
+            // bare member), so the `this.`/`::` bypasses are inert — kept for
+            // shared-shape parity — or a method group through a receiver
+            // (`worker.Run`), the only dotted one, which skips the gate as its
+            // TS twin's `skipGate` does. Gate: definedHere ∪ importedNames.
             if !c.name.starts_with("this.")
                 && !c.name.contains("::")
+                && !c.name.contains('.')
                 && !self.defined_fn_names.contains(&c.name)
                 && !self.imported_names.contains(&c.name)
             {
@@ -1636,10 +1631,8 @@ impl<'t> Walker<'t> {
                 }
             }
             // (property_declaration's bump is structurally null for C# — not ported.)
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -1689,10 +1682,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -1706,8 +1697,7 @@ impl<'t> Walker<'t> {
 fn property_bodies(node: Node) -> Vec<Node> {
     let mut bodies = Vec::new();
     if let Some(accessors) = node.child_by_field_name("accessors") {
-        for i in 0..accessors.named_child_count() {
-            let Some(accessor) = accessors.named_child(i) else { continue };
+        for accessor in accessors.named_children(&mut accessors.walk()) {
             if accessor.kind() != "accessor_declaration" {
                 continue;
             }
@@ -1727,11 +1717,9 @@ fn last_named_child(node: Node) -> Option<Node> {
 }
 
 fn find_anonymous_class_body(node: Node) -> Option<Node> {
-    for i in 0..node.named_child_count() {
-        if let Some(child) = node.named_child(i) {
-            if matches!(child.kind(), "class_body" | "declaration_list") {
-                return Some(child);
-            }
+    for child in node.named_children(&mut node.walk()) {
+        if matches!(child.kind(), "class_body" | "declaration_list") {
+            return Some(child);
         }
     }
     None

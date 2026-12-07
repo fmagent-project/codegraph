@@ -27,7 +27,8 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
-import { escapeRegExp } from '../utils';
+import { escapeRegExp, maxOf } from '../utils';
+import { nodesAroundLine, nodesNamed } from './nodes-around';
 
 const TYPE_KINDS: ReadonlySet<Node['kind']> = new Set<Node['kind']>(['class', 'struct', 'enum', 'interface', 'protocol', 'type_alias']);
 
@@ -83,8 +84,69 @@ export function declaresExtension(lines: readonly string[], node: Pick<Node, 'st
   return DECLARATION_KEYWORD.exec(head)?.[1] === 'extension';
 }
 
-/** A declaration's inheritance clause: `struct HomeView: View, Sendable {` → `View, Sendable`. */
-const INHERITANCE_CLAUSE = /\b(?:class|struct|enum|actor|protocol|extension)\s+[A-Za-z_][\w.]*\s*(?:<[^{}]*?>)?\s*:\s*([^{]*?)\s*(?:\bwhere\b[^{]*)?\{/;
+/**
+ * A declaration's header, from its keyword to the brace that opens its body,
+ * with its inheritance clause if it has one: `struct HomeView: View, Sendable {`
+ * → `View, Sendable`. Matched from the declaration's own keyword only: the
+ * first lines of a type with no clause hold its members, and a nested type's
+ * clause there (`struct User { enum CodingKeys: String, CodingKey {`) is not
+ * the outer type's (#3213).
+ */
+const INHERITANCE_CLAUSE = /^(?:class|struct|enum|actor|protocol|extension)\s+[A-Za-z_][\w.]*\s*(?:<[^{}]*?>)?\s*(?::\s*([^{]*?))?\s*(?:\bwhere\b[^{]*)?\{/;
+
+/**
+ * `text` with its Swift comments and string literals blanked, newlines kept:
+ * line comments, block comments (which nest), `"…"`, multi-line `"""…"""` and
+ * raw `#"…"#` strings. A keyword, colon or brace written in a comment or in an
+ * attribute's message is no part of a declaration's header.
+ */
+function blankSwiftCommentsAndStrings(text: string): string {
+  const out = text.split('');
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k < to; k++) if (out[k] !== '\n' && out[k] !== '\r') out[k] = ' ';
+  };
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith('//', i)) {
+      const end = text.indexOf('\n', i);
+      const stop = end < 0 ? text.length : end;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    if (text.startsWith('/*', i)) {
+      let depth = 0;
+      let j = i;
+      do {
+        if (text.startsWith('/*', j)) { depth++; j += 2; }
+        else if (text.startsWith('*/', j)) { depth--; j += 2; }
+        else j++;
+      } while (depth > 0 && j < text.length);
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    let hashes = 0;
+    while (text[i + hashes] === '#') hashes++;
+    if (text[i + hashes] !== '"') {
+      i += Math.max(hashes, 1);
+      continue;
+    }
+    // A raw string (`#"…"#`) ends only at its own count of `#`s, and its
+    // backslashes escape nothing.
+    const multiline = text.startsWith('"""', i + hashes);
+    const close = (multiline ? '"""' : '"') + '#'.repeat(hashes);
+    let j = i + hashes + (multiline ? 3 : 1);
+    while (j < text.length && !text.startsWith(close, j)) {
+      if (!multiline && text[j] === '\n') break;
+      j += hashes === 0 && text[j] === '\\' ? 2 : 1;
+    }
+    j = text.startsWith(close, j) ? j + close.length : Math.min(j, text.length);
+    blank(i, j);
+    i = j;
+  }
+  return out.join('');
+}
 
 /** The supertypes a Swift type node's own declaration names: `View`, `Sendable` for `struct HomeView: View, Sendable {`. */
 function declaredSupertypes(node: Node, context: ResolutionContext): string[] {
@@ -94,8 +156,12 @@ function declaredSupertypes(node: Node, context: ResolutionContext): string[] {
   let names: string[] = [];
   const lines = linesOf(node.filePath, context);
   if (lines) {
-    const head = [(lines[node.startLine - 1] ?? '').slice(node.startColumn), ...lines.slice(node.startLine, Math.min(node.endLine, node.startLine + 6))].join(' ');
-    const clause = INHERITANCE_CLAUSE.exec(head.replace(/"(?:[^"\\\n]|\\.)*"/g, '""'))?.[1];
+    const head = blankSwiftCommentsAndStrings(
+      [(lines[node.startLine - 1] ?? '').slice(node.startColumn), ...lines.slice(node.startLine, Math.min(node.endLine, node.startLine + 6))].join('\n'),
+    ).replace(/\s+/g, ' ');
+    // The declaration's keyword comes after its attributes and modifiers.
+    const keyword = DECLARATION_KEYWORD.exec(head);
+    const clause = keyword ? INHERITANCE_CLAUSE.exec(head.slice(keyword.index))?.[1] : undefined;
     if (clause) {
       names = clause
         .split(',')
@@ -258,7 +324,7 @@ function fitsPath(node: Node, path: string, context: ResolutionContext): boolean
   // level — the grammar ends `enum NIOBSDSocket {` at an `#if` right inside
   // it, so `typealias Handle` loses its parent. It still shares a file with a
   // declaration or extension of the parent the site names.
-  if (context.getNodesInFile(node.filePath).some((p) => p.name === parentName && TYPE_KINDS.has(p.kind) && p.id !== node.id)) return true;
+  if (nodesNamed(context, node.filePath, parentName).some((p) => p.name === parentName && TYPE_KINDS.has(p.kind) && p.id !== node.id)) return true;
   // `App.Build`: a top-level type under a qualifier that names no type — a module.
   return !head.includes('::') && !context.getNodesByName(head).some((n) => n.language === 'swift' && TYPE_KINDS.has(n.kind));
 }
@@ -309,7 +375,7 @@ function declarationFor(name: string, written: string, ref: UnresolvedRef, from:
     // over another package's. A tie is left unresolved.
     found = declarations.find((n) => n.filePath === ref.filePath) ?? null;
     if (!found) {
-      const near = Math.max(...declarations.map((n) => sharedDirs(n.filePath, ref.filePath)));
+      const near = maxOf(declarations.map((n) => sharedDirs(n.filePath, ref.filePath)));
       const nearest = declarations.filter((n) => sharedDirs(n.filePath, ref.filePath) === near);
       found = nearest.length === 1 ? nearest[0]! : null;
     }
@@ -404,8 +470,7 @@ export function resolveSwiftTypePathCall(ref: UnresolvedRef, context: Resolution
 
 /** Is this case declared in a `@Reducer enum`? */
 function isReducerEnum(member: Node, context: ResolutionContext): boolean {
-  const owner = context
-    .getNodesInFile(member.filePath)
+  const owner = nodesAroundLine(context, member.filePath, member.startLine)
     .filter((t) => t.kind === 'enum' && t.startLine <= member.startLine && t.endLine >= member.endLine)
     .reduce<Node | null>((inner, t) => (!inner || t.startLine >= inner.startLine ? t : inner), null);
   if (!owner) return false;
@@ -437,8 +502,7 @@ function ownerPath(member: Node, context: ResolutionContext): string | null {
   let path: string | null = cut < 0 ? null : member.qualifiedName.slice(0, cut);
   if (path !== null) {
     const first = path.split('::')[0]!;
-    const outer = context
-      .getNodesInFile(member.filePath)
+    const outer = nodesAroundLine(context, member.filePath, member.startLine)
       .filter((t) => t.name === first && TYPE_KINDS.has(t.kind) && t.startLine <= member.startLine && t.endLine >= member.endLine)
       .reduce<Node | null>((out, t) => (!out || t.startLine < out.startLine ? t : out), null);
     const extended = outer ? extendedPath(outer, context) : null;
