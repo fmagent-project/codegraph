@@ -1,6 +1,9 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getChildByField, getNodeText } from '../tree-sitter-helpers';
+import { getChildByField, getNodeText, namedChildrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
+
+/** Per tree, by a parent's id: what cppExtractor.getVisibility found among its children. */
+const CPP_VISIBILITY_SEEN = new WeakMap<object, Map<number, 'public' | 'private' | 'protected' | undefined>>();
 
 /**
  * Resolve the declared identifier inside a C declarator. A `declaration`'s
@@ -238,8 +241,7 @@ function findDeclaratorQualifiedId(declarator: SyntaxNode): SyntaxNode | undefin
   while (queue.length > 0) {
     const current = queue.shift()!;
     if (current.type === 'qualified_identifier') return current;
-    for (let i = 0; i < current.namedChildCount; i++) {
-      const child = current.namedChild(i);
+    for (const child of namedChildrenOf(current)) {
       // Don't descend into parameters, the trailing return type or the
       // clauses after them — `const std::string&`, `-> std::string`,
       // nlohmann/json's `noexcept(noexcept(JSONSerializer<U>::to_json(…)))`,
@@ -601,8 +603,7 @@ export const cExtractor: LanguageExtractor = {
     // to become the enum/struct node name. `typedef union { ... } name;` takes the
     // same route — otherwise the union body would mint a second, `<anonymous>` node
     // beside the alias.
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (!child) continue;
       if (child.type === 'enum_specifier' && getChildByField(child, 'body')) return 'enum';
       if (
@@ -735,7 +736,7 @@ const CPP_COMMENT_OR_LITERAL_RE =
  * still lines up with the source.
  */
 function maskCppCommentsAndLiterals(source: string): string {
-  return source.replace(CPP_COMMENT_OR_LITERAL_RE, (m) => m.replace(/[^\r\n]/g, ' '));
+  return source.replace(CPP_COMMENT_OR_LITERAL_RE, (m) => (m.includes('\n') || m.includes('\r') ? m.replace(/[^\r\n]/g, ' ') : ' '.repeat(m.length)));
 }
 
 /**
@@ -778,14 +779,18 @@ function pushCppRunTokens(spans: Array<[number, number]>, run: string, start: nu
  */
 function blankCppSpans(source: string, spans: ReadonlyArray<readonly [number, number]>, code?: string): string {
   if (spans.length === 0) return source;
+  const ordered = [...spans].sort((a, b) => a[0] - b[0]);
   const blank = (text: string): string => {
-    const chars = text.split('');
-    for (const [start, end] of spans) {
-      for (let k = start; k < end; k++) {
-        if (chars[k] !== '\n' && chars[k] !== '\r') chars[k] = ' ';
-      }
+    let out = '';
+    let at = 0;
+    for (const [start, end] of ordered) {
+      const from = Math.max(start, at);
+      if (from >= end) continue;
+      const span = text.slice(from, end);
+      out += text.slice(at, from) + (span.includes('\n') || span.includes('\r') ? span.replace(/[^\r\n]/g, ' ') : ' '.repeat(span.length));
+      at = end;
     }
-    return chars.join('');
+    return out + text.slice(at);
   };
   const out = blank(source);
   if (code !== undefined) cppMaskMemo = { source: out, code: blank(code) };
@@ -1312,7 +1317,7 @@ export function blankCppAnnotationMacroCalls(source: string, options: { keepCRet
   if (!/^[ \t]*[A-Z][A-Z0-9_]{2,}\s*\(/m.test(source)) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
-  const chars = source.split('');
+  let chars: string[] | null = null;
   const re = /^([ \t]*)([A-Z][A-Z0-9_]{2,})(\s*)\(/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
@@ -1346,12 +1351,13 @@ export function blankCppAnnotationMacroCalls(source: string, options: { keepCRet
     // (`;`), init-list item (`,`/`{`), or expression fragment (operator) is not.
     if (!after || !/[A-Za-z_~#]/.test(after)) continue;
     if (options.keepCReturnTypes && macroStart === m.index && isCReturnTypeMacro(source, m.index, open, end, j)) continue;
+    chars ??= source.split('');
     for (let k = macroStart; k < end; k++) {
       if (chars[k] !== '\n' && chars[k] !== '\r') chars[k] = ' ';
     }
     re.lastIndex = end;
   }
-  return rawStrings.restore(chars.join(''));
+  return rawStrings.restore(chars ? chars.join('') : source);
 }
 
 /** A macro argument that reads as a C type: `char *`, `const cJSON *`, `unsigned long`, `git_repository *`. */
@@ -1578,7 +1584,7 @@ export function blankCppInlineAnnotationMacros(source: string): string {
   if (!/\b(?:UMETA|UPARAM|UE_DEPRECATED)/.test(source)) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
-  const chars = source.split('');
+  let chars: string[] | null = null;
   const re = new RegExp(CPP_INLINE_ANNOTATION_RE.source, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
@@ -1603,12 +1609,13 @@ export function blankCppInlineAnnotationMacros(source: string): string {
       }
     }
     if (end < 0) continue;
+    chars ??= source.split('');
     for (let k = m.index; k < end; k++) {
       if (chars[k] !== '\n' && chars[k] !== '\r') chars[k] = ' ';
     }
     re.lastIndex = end;
   }
-  return rawStrings.restore(chars.join(''));
+  return rawStrings.restore(chars ? chars.join('') : source);
 }
 
 /**
@@ -2739,7 +2746,7 @@ export function blankCDesignatedMacroArgs(source: string): string {
   if (source.indexOf('=') === -1) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
-  const out = source.split('');
+  let out: string[] | null = null;
   const re = /^[ \t]*([A-Z_][A-Z0-9_]*)\s*\(/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source))) {
@@ -2757,10 +2764,11 @@ export function blankCDesignatedMacroArgs(source: string): string {
     // A designator at argument depth: `.name =` or `[index] =`.
     if (!/(^|[,{(\s])(\.[A-Za-z_]\w*|\[[^\]]+\])\s*=[^=]/.test(args)) continue;
     if (!/^\s*;/.test(source.slice(close + 1))) continue;
+    out ??= source.split('');
     for (let k = open + 1; k < close; k++) if (out[k] !== '\n') out[k] = ' ';
     re.lastIndex = close;
   }
-  return rawStrings.restore(out.join(''));
+  return rawStrings.restore(out ? out.join('') : source);
 }
 
 /**
@@ -3091,26 +3099,31 @@ export const cppExtractor: LanguageExtractor = {
     return parameters ? getNodeText(parameters, source) + (node.type === 'declaration' ? ';' : '') : undefined;
   },
   getVisibility: (node) => {
-    // Check for access specifier in parent
+    // Check for access specifier in parent. The answer is the parent's, so
+    // it is read once for each parent and kept: read again for every member,
+    // a file of twenty thousand functions spent a minute on it, each one
+    // reading every sibling it has.
     const parent = node.parent;
-    if (parent) {
-      for (let i = 0; i < parent.childCount; i++) {
-        const child = parent.child(i);
-        if (child?.type === 'access_specifier') {
-          const text = child.text;
-          if (text.includes('public')) return 'public';
-          if (text.includes('private')) return 'private';
-          if (text.includes('protected')) return 'protected';
-        }
-      }
+    if (!parent) return undefined;
+    const tree = node.tree;
+    let seen = CPP_VISIBILITY_SEEN.get(tree);
+    if (!seen) CPP_VISIBILITY_SEEN.set(tree, (seen = new Map()));
+    if (seen.has(parent.id)) return seen.get(parent.id);
+    let found: 'public' | 'private' | 'protected' | undefined;
+    for (let child = parent.firstChild; child && !found; child = child.nextSibling) {
+      if (child.type !== 'access_specifier') continue;
+      const text = child.text;
+      if (text.includes('public')) found = 'public';
+      else if (text.includes('private')) found = 'private';
+      else if (text.includes('protected')) found = 'protected';
     }
-    return undefined;
+    seen.set(parent.id, found);
+    return found;
   },
   resolveTypeAliasKind: (node, _source) => {
     // C++ typedef: `typedef enum { ... } name;`, `typedef struct { ... } name;`,
     // or `typedef union { ... } name;` — see the C extractor.
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (!child) continue;
       if (child.type === 'enum_specifier' && getChildByField(child, 'body')) return 'enum';
       if (
